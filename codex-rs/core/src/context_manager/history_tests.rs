@@ -1751,3 +1751,105 @@ fn text_only_items_unchanged() {
 
     assert_eq!(estimated, raw_len);
 }
+
+// ---------------------------------------------------------------------------
+// ensure_assistant_content_before_tool_calls
+// ---------------------------------------------------------------------------
+
+fn function_call(name: &str, call_id: &str) -> ResponseItem {
+    ResponseItem::FunctionCall {
+        id: None,
+        name: name.to_string(),
+        namespace: None,
+        arguments: "{}".to_string(),
+        call_id: call_id.to_string(),
+    }
+}
+
+fn function_call_output(call_id: &str) -> ResponseItem {
+    ResponseItem::FunctionCallOutput {
+        call_id: call_id.to_string(),
+        output: FunctionCallOutputPayload {
+            body: FunctionCallOutputBody::Text("ok".to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn ensure_assistant_before_tool_calls_single_turn_swap() {
+    // Simulate stream delivering tool-call before assistant message in one turn.
+    let mut items = vec![
+        user_msg("hi"),
+        function_call("read_file", "c1"),
+        assistant_msg("Let me read that"),
+        function_call_output("c1"),
+    ];
+
+    normalize::ensure_assistant_content_before_tool_calls(&mut items);
+
+    // Assistant message should now precede the tool call.
+    assert!(matches!(&items[1], ResponseItem::Message { role, .. } if role == "assistant"));
+    assert!(matches!(&items[2], ResponseItem::FunctionCall { call_id, .. } if call_id == "c1"));
+}
+
+#[test]
+fn ensure_assistant_before_tool_calls_already_ordered() {
+    // Already correct: assistant message before tool call.
+    let mut items = vec![
+        user_msg("hi"),
+        assistant_msg("Let me read that"),
+        function_call("read_file", "c1"),
+        function_call_output("c1"),
+    ];
+
+    let expected = items.clone();
+    normalize::ensure_assistant_content_before_tool_calls(&mut items);
+
+    assert_eq!(items, expected, "items should not be reordered");
+}
+
+#[test]
+fn ensure_assistant_before_tool_calls_multi_turn_no_cross_contamination() {
+    // Turn 1 is correct.  Turn 2 has reversed order.
+    // The function must NOT move Turn 2's assistant into Turn 1.
+    let mut items = vec![
+        // Turn 1: correct order
+        user_msg("turn1"),
+        assistant_msg("helping turn1"),
+        function_call("tool_a", "c1"),
+        function_call_output("c1"),
+        // Turn 2: reversed (tool call before assistant)
+        user_msg("turn2"),
+        function_call("tool_b", "c2"),
+        assistant_msg("helping turn2"),
+        function_call_output("c2"),
+    ];
+
+    normalize::ensure_assistant_content_before_tool_calls(&mut items);
+
+    // Turn 1 should be untouched.
+    assert!(matches!(&items[1], ResponseItem::Message { role, content, .. }
+        if role == "assistant" && matches!(&content[0], ContentItem::OutputText { text } if text == "helping turn1")));
+    assert!(matches!(&items[2], ResponseItem::FunctionCall { call_id, .. } if call_id == "c1"));
+
+    // Turn 2 should now be fixed: assistant before tool call.
+    assert!(matches!(&items[5], ResponseItem::Message { role, content, .. }
+        if role == "assistant" && matches!(&content[0], ContentItem::OutputText { text } if text == "helping turn2")));
+    assert!(matches!(&items[6], ResponseItem::FunctionCall { call_id, .. } if call_id == "c2"));
+}
+
+#[test]
+fn ensure_assistant_before_tool_calls_no_assistant_msg() {
+    // Tool call with no assistant message at all — nothing to move.
+    let mut items = vec![
+        user_msg("hi"),
+        function_call("read_file", "c1"),
+        function_call_output("c1"),
+    ];
+
+    let expected = items.clone();
+    normalize::ensure_assistant_content_before_tool_calls(&mut items);
+
+    assert_eq!(items, expected);
+}

@@ -289,6 +289,98 @@ where
     }
 }
 
+/// Ensure that assistant messages with non-empty text content precede any
+/// tool-call objects that follow in the same turn.  Some third-party API
+/// providers (e.g. DeepSeek, GPT-series proxies) strictly enforce that an
+/// assistant message carrying `tool_calls` must be followed by the
+/// corresponding tool-output messages.  When the model stream delivers the
+/// tool-call `OutputItemDone` before the assistant-message `OutputItemDone`,
+/// the inline recording order ends up reversed.
+///
+/// This function identifies each "assistant turn" (a contiguous run of
+/// non-user items after the last user message or the start of the list) and,
+/// within that run, moves any assistant message with non-empty text so that
+/// it appears before the first tool-call object.
+pub(crate) fn ensure_assistant_content_before_tool_calls(items: &mut Vec<ResponseItem>) {
+    if items.len() < 2 {
+        return;
+    }
+
+    // Identify the start indices of each assistant turn.  A new turn begins
+    // at index 0 or right after every user message.
+    let mut turn_starts: Vec<usize> = vec![0];
+    for (i, item) in items.iter().enumerate() {
+        if matches!(item, ResponseItem::Message { role, .. } if role == "user") {
+            turn_starts.push(i + 1);
+        }
+    }
+
+    // Process each turn segment in reverse order so that index shifts from
+    // earlier inserts don't affect later segments.
+    let len = items.len();
+    for &start in turn_starts.iter().rev() {
+        // Determine the end of this turn: the next user message or the end
+        // of the list.
+        let end = items[start..]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(offset, it)| {
+                if matches!(it, ResponseItem::Message { role, .. } if role == "user") {
+                    Some(start + offset)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(len);
+
+        if end - start < 2 {
+            continue;
+        }
+
+        let segment = &items[start..end];
+
+        // Find the first tool-call index within this segment.
+        let first_tool = segment.iter().position(|it| {
+            matches!(
+                it,
+                ResponseItem::FunctionCall { .. }
+                    | ResponseItem::LocalShellCall { .. }
+                    | ResponseItem::CustomToolCall { .. }
+            )
+        });
+
+        // Find the assistant message with non-empty text that appears *after*
+        // the first tool-call in this segment.
+        let assistant_after_tool = first_tool.and_then(|tool_rel| {
+            segment[tool_rel..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, it)| {
+                    if let ResponseItem::Message { role, content, .. } = it {
+                        if role == "assistant"
+                            && content.iter().any(|c| {
+                                matches!(c, ContentItem::OutputText { text } if !text.is_empty())
+                            })
+                        {
+                            return Some(tool_rel + offset);
+                        }
+                    }
+                    None
+                })
+        });
+
+        if let (Some(tool_rel), Some(msg_rel)) = (first_tool, assistant_after_tool) {
+            if msg_rel > tool_rel {
+                let abs_msg = start + msg_rel;
+                let abs_tool = start + tool_rel;
+                let msg = items.remove(abs_msg);
+                items.insert(abs_tool, msg);
+            }
+        }
+    }
+}
+
 /// Strip image content from messages and tool outputs when the model does not support images.
 /// When `input_modalities` contains `InputModality::Image`, no stripping is performed.
 pub(crate) fn strip_images_when_unsupported(
